@@ -122,11 +122,89 @@ TEST(TestCancelPreservesFIFO) {
 
     orderbook.CancelOrder(1);
     auto trades = orderbook.AddOrder(
-        std::make_shared<Order>(OrderType::GoodTillCancel, 4, Side::Sell, 100, 10)
+        std::make_shared<Order>(OrderType::GoodTillCancel, 4, Side::Sell, 100, 20)
     );
 
-    ASSERT_EQ(trades.size(), 1);
+    ASSERT_EQ(trades.size(), 2);
+    ASSERT_EQ(trades[0].GetBidTrade().orderId_, 2);           // survivors fill in arrival order
+    ASSERT_EQ(trades[1].GetBidTrade().orderId_, 3);
+}
+
+TEST(TestCancelMiddlePreservesFIFO) {
+    Orderbook orderbook;
+    for (OrderId id = 1; id <= 4; ++id) {
+        orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, id, Side::Buy, 100, 10));
+    }
+
+    orderbook.CancelOrder(2);
+    auto trades = orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 5, Side::Sell, 100, 30));
+
+    ASSERT_EQ(trades.size(), 3);
+    ASSERT_EQ(trades[0].GetBidTrade().orderId_, 1);
+    ASSERT_EQ(trades[1].GetBidTrade().orderId_, 3);
+    ASSERT_EQ(trades[2].GetBidTrade().orderId_, 4);
+}
+
+TEST(TestRepeatedCancelPreservesFIFO) {
+    Orderbook orderbook;
+    for (OrderId id = 1; id <= 5; ++id) {
+        orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, id, Side::Buy, 100, 10));
+    }
+
+    orderbook.CancelOrder(1);
+    orderbook.CancelOrder(3);
+    orderbook.CancelOrder(5);
+    ASSERT_EQ(orderbook.Size(), 2);
+
+    auto trades = orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 6, Side::Sell, 100, 20));
+
+    ASSERT_EQ(trades.size(), 2);
     ASSERT_EQ(trades[0].GetBidTrade().orderId_, 2);
+    ASSERT_EQ(trades[1].GetBidTrade().orderId_, 4);
+}
+
+TEST(TestCancelCompactionPreservesFIFO) {
+    Orderbook orderbook;
+    for (OrderId id = 1; id <= 10; ++id) {
+        orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, id, Side::Buy, 100, 10));
+    }
+
+    // Cancelling more than half the level triggers a compaction; the cancel
+    // after it relies on the indices refreshed by that compaction.
+    for (OrderId id = 1; id <= 7; ++id) {
+        orderbook.CancelOrder(id);
+    }
+    orderbook.CancelOrder(9);
+    ASSERT_EQ(orderbook.Size(), 2);
+
+    auto infos = orderbook.GetOrderInfos();
+    ASSERT_EQ(infos.GetBids().size(), 1);
+    ASSERT_EQ(infos.GetBids()[0].quantity_, 20);
+
+    auto trades = orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 11, Side::Sell, 100, 20));
+
+    ASSERT_EQ(trades.size(), 2);
+    ASSERT_EQ(trades[0].GetBidTrade().orderId_, 8);
+    ASSERT_EQ(trades[1].GetBidTrade().orderId_, 10);
+    ASSERT_EQ(orderbook.Size(), 0);
+}
+
+TEST(TestFillOrKillPreservesFIFO) {
+    Orderbook orderbook;
+    for (OrderId id = 1; id <= 3; ++id) {
+        orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, id, Side::Buy, 100, 10));
+    }
+
+    // The FOK fills the head order, which is then removed from the level.
+    auto fokTrades = orderbook.AddOrder(std::make_shared<Order>(OrderType::FillOrKill, 4, Side::Sell, 100, 10));
+    ASSERT_EQ(fokTrades.size(), 1);
+    ASSERT_EQ(fokTrades[0].GetBidTrade().orderId_, 1);
+
+    auto trades = orderbook.AddOrder(std::make_shared<Order>(OrderType::GoodTillCancel, 5, Side::Sell, 100, 20));
+
+    ASSERT_EQ(trades.size(), 2);
+    ASSERT_EQ(trades[0].GetBidTrade().orderId_, 2);
+    ASSERT_EQ(trades[1].GetBidTrade().orderId_, 3);
 }
 
 TEST(TestMarketOrderBuy) {
@@ -605,6 +683,10 @@ int main() {
     RUN_TEST(TestPricePriority);
     RUN_TEST(TestTimePriority_FIFO);
     RUN_TEST(TestCancelPreservesFIFO);
+    RUN_TEST(TestCancelMiddlePreservesFIFO);
+    RUN_TEST(TestRepeatedCancelPreservesFIFO);
+    RUN_TEST(TestCancelCompactionPreservesFIFO);
+    RUN_TEST(TestFillOrKillPreservesFIFO);
     RUN_TEST(TestMarketOrderBuy);
     RUN_TEST(TestMarketOrderSell);
     RUN_TEST(TestMarketOrderEmptyBook);
@@ -619,7 +701,7 @@ int main() {
     RUN_TEST(TestMinNotionalValidation);
     RUN_TEST(TestMarketOrderValidation);
 
-    std::cout << "\nAll " << 22 << " functionality tests passed!\n";
+    std::cout << "\nAll " << 26 << " functionality tests passed!\n";
 
     PrintPerformanceHeader();
 

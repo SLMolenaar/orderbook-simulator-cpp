@@ -330,15 +330,16 @@ classDiagram
 
 ```
 Orderbook
-├── bids_: map<Price, OrderPointers, greater>  // Best bid first
-├── asks_: map<Price, OrderPointers, less>     // Best ask first
+├── bids_: map<Price, PriceLevel, greater>  // Best bid first
+├── asks_: map<Price, PriceLevel, less>     // Best ask first
 └── orders_: unordered_map<OrderId, OrderEntry> // O(1) lookup
 ```
 
 **Price levels** are stored in ordered maps for efficient best bid/ask access. Within each price level, orders are
 maintained in a FIFO queue for time priority.
 
-**Order lookup** uses a hash map storing both the order pointer and its iterator position, enabling O(1) cancellation.
+**Order lookup** uses a hash map storing both the order pointer and its index in the price level vector, enabling
+amortized O(1) cancellation.
 
 ### Matching Logic
 
@@ -370,7 +371,7 @@ Processing pipeline tracks sequence numbers, latency, and message statistics.
 | Operation      | Complexity | Measured Throughput        |
 |----------------|------------|----------------------------|
 | Add Order      | O(log n)   | ~2,700,000 ops/sec         |
-| Cancel Order   | O(1)       | ~6,600,000 ops/sec         |
+| Cancel Order   | O(1) amortized | ~6,600,000 ops/sec         |
 | Modify Order   | O(log n)   | ~3,800,000 ops/sec         |
 | Match Orders   | O(k log n) | ~1,000,000 matches/sec |
 | Get Order Info | O(m)       | ~940,000 snapshots/sec     |
@@ -390,7 +391,10 @@ characteristics.
 **Why separate bids/asks maps?** Allows different sorting orders (descending for bids, ascending for asks) and
 simplifies best bid/ask access.
 
-**Why store iterators in OrderEntry?** Enables O(1) removal from the price level list when canceling orders.
+**Why store indices in OrderEntry?** Enables O(1) removal from the price level vector when canceling orders. A cancel
+leaves a null tombstone in its slot instead of moving another order into it, so the remaining orders keep their
+arrival order (FIFO). Matching skips tombstones, and a level is compacted once more than half of its slots are
+tombstones, which keeps cancellation amortized O(1).
 
 **Why shared_ptr for orders?** Allows orders to be referenced in multiple places (main map, price level list) without
 copying. Trade-off between memory overhead and simplicity.

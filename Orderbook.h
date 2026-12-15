@@ -27,8 +27,16 @@ private:
         std::size_t location_; // index into the price level vector
     };
 
-    std::map<Price, OrderPointers, std::greater<Price> > bids_;
-    std::map<Price, OrderPointers, std::less<Price> > asks_;
+    // Orders at one price in arrival (time) order. Cancelled orders leave a
+    // nullptr tombstone in their slot, so the survivors never move and FIFO
+    // priority is preserved without shifting the vector on every cancel.
+    struct PriceLevel {
+        OrderPointers slots_;
+        std::size_t liveCount_{0}; // number of non-null slots
+    };
+
+    std::map<Price, PriceLevel, std::greater<Price> > bids_;
+    std::map<Price, PriceLevel, std::less<Price> > asks_;
     std::unordered_map<OrderId, OrderEntry> orders_;
 
     std::chrono::system_clock::time_point lastDayReset_;
@@ -106,6 +114,16 @@ private:
         }
     }
 
+    // Drop the tombstones from a level and refresh the stored indices of the
+    // survivors. Relative order is kept, so time priority is unaffected.
+    void CompactLevel(PriceLevel &level) {
+        auto &slots = level.slots_;
+        slots.erase(std::remove(slots.begin(), slots.end(), nullptr), slots.end());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            orders_.at(slots[i]->GetOrderId()).location_ = i;
+        }
+    }
+
     void CancelGoodForDayOrders() {
         std::vector<OrderId> ordersToCancel;
         for (const auto &[orderId, entry]: orders_) {
@@ -125,9 +143,10 @@ private:
         std::vector<std::pair<OrderPointer, Quantity> > matchingOrders;
 
         if (order->GetSide() == Side::Buy) {
-            for (auto &[askPrice, askOrders]: asks_) {
+            for (auto &[askPrice, askLevel]: asks_) {
                 if (askPrice > order->GetPrice()) break;
-                for (auto &ask: askOrders) {
+                for (auto &ask: askLevel.slots_) {
+                    if (!ask) continue; // cancelled slot
                     Quantity matchQty = std::min(remainingQuantity, ask->GetRemainingQuantity());
                     matchingOrders.push_back({ask, matchQty});
                     remainingQuantity -= matchQty;
@@ -136,9 +155,10 @@ private:
                 if (remainingQuantity == 0) break;
             }
         } else {
-            for (auto &[bidPrice, bidOrders]: bids_) {
+            for (auto &[bidPrice, bidLevel]: bids_) {
                 if (bidPrice < order->GetPrice()) break;
-                for (auto &bid: bidOrders) {
+                for (auto &bid: bidLevel.slots_) {
+                    if (!bid) continue; // cancelled slot
                     Quantity matchQty = std::min(remainingQuantity, bid->GetRemainingQuantity());
                     matchingOrders.push_back({bid, matchQty});
                     remainingQuantity -= matchQty;
@@ -197,8 +217,10 @@ private:
         while (true) {
             if (bids_.empty() || asks_.empty()) break;
 
-            auto &[bidPrice, bids] = *bids_.begin();
-            auto &[askPrice, asks] = *asks_.begin();
+            auto &[bidPrice, bidLevel] = *bids_.begin();
+            auto &[askPrice, askLevel] = *asks_.begin();
+            auto &bids = bidLevel.slots_;
+            auto &asks = askLevel.slots_;
 
             if (bidPrice < askPrice) break;
 
@@ -208,7 +230,12 @@ private:
             std::size_t bidIdx = 0, askIdx = 0;
             std::vector<OrderId> filledOrders;
 
-            while (bidIdx < bids.size() && askIdx < asks.size()) {
+            while (true) {
+                // Step over tombstones left behind by cancellations.
+                while (bidIdx < bids.size() && !bids[bidIdx]) ++bidIdx;
+                while (askIdx < asks.size() && !asks[askIdx]) ++askIdx;
+                if (bidIdx >= bids.size() || askIdx >= asks.size()) break;
+
                 auto &bid = bids[bidIdx];
                 auto &ask = asks[askIdx];
 
@@ -234,10 +261,12 @@ private:
 
                 if (bid->IsFilled()) {
                     filledOrders.push_back(bid->GetOrderId());
+                    --bidLevel.liveCount_;
                     ++bidIdx;
                 }
                 if (ask->IsFilled()) {
                     filledOrders.push_back(ask->GetOrderId());
+                    --askLevel.liveCount_;
                     ++askIdx;
                 }
             }
@@ -247,23 +276,24 @@ private:
                 orders_.erase(orderId);
             }
 
-            // Erase the consumed prefix from each vector in one shot.
-            // Remaining orders' indices in orders_ are now stale — fix them up.
+            // Erase the consumed prefix (filled orders and tombstones) from each
+            // vector in one shot. Remaining orders' indices in orders_ are now
+            // stale, so fix them up; tombstones have no entry to update.
             if (bidIdx > 0) {
                 bids.erase(bids.begin(), bids.begin() + bidIdx);
                 for (std::size_t i = 0; i < bids.size(); ++i) {
-                    orders_.at(bids[i]->GetOrderId()).location_ = i;
+                    if (bids[i]) orders_.at(bids[i]->GetOrderId()).location_ = i;
                 }
             }
             if (askIdx > 0) {
                 asks.erase(asks.begin(), asks.begin() + askIdx);
                 for (std::size_t i = 0; i < asks.size(); ++i) {
-                    orders_.at(asks[i]->GetOrderId()).location_ = i;
+                    if (asks[i]) orders_.at(asks[i]->GetOrderId()).location_ = i;
                 }
             }
 
-            if (bids.empty()) bids_.erase(bidPrice);
-            if (asks.empty()) asks_.erase(askPrice);
+            if (bidLevel.liveCount_ == 0) bids_.erase(bidPrice);
+            if (askLevel.liveCount_ == 0) asks_.erase(askPrice);
         }
 
         // Cancel any unfilled IOC remainder directly by ID — no book scan needed.
@@ -316,9 +346,10 @@ private:
                     OrderType::GoodTillCancel, syntheticId++,
                     Side::Buy, level.price, level.quantity
                 );
-                auto &orders = bids_[level.price];
-                orders.push_back(order);
-                orders_.insert({order->GetOrderId(), OrderEntry{order, orders.size() - 1}});
+                auto &priceLevel = bids_[level.price];
+                priceLevel.slots_.push_back(order);
+                ++priceLevel.liveCount_;
+                orders_.insert({order->GetOrderId(), OrderEntry{order, priceLevel.slots_.size() - 1}});
             } catch (const std::invalid_argument &) { continue; }
         }
 
@@ -329,9 +360,10 @@ private:
                     OrderType::GoodTillCancel, syntheticId++,
                     Side::Sell, level.price, level.quantity
                 );
-                auto &orders = asks_[level.price];
-                orders.push_back(order);
-                orders_.insert({order->GetOrderId(), OrderEntry{order, orders.size() - 1}});
+                auto &priceLevel = asks_[level.price];
+                priceLevel.slots_.push_back(order);
+                ++priceLevel.liveCount_;
+                orders_.insert({order->GetOrderId(), OrderEntry{order, priceLevel.slots_.size() - 1}});
             } catch (const std::invalid_argument &) { continue; }
         }
 
@@ -379,16 +411,17 @@ public:
             return MatchFillOrKill(order);
         }
 
-        OrderPointers* ordersPtr;
+        PriceLevel* levelPtr;
 
         if (order->GetSide() == Side::Buy) {
-            ordersPtr = &bids_[order->GetPrice()];
+            levelPtr = &bids_[order->GetPrice()];
         } else {
-            ordersPtr = &asks_[order->GetPrice()];
+            levelPtr = &asks_[order->GetPrice()];
         }
 
-        ordersPtr->push_back(order);
-        orders_.insert({order->GetOrderId(), OrderEntry{order, ordersPtr->size() - 1}});
+        levelPtr->slots_.push_back(order);
+        ++levelPtr->liveCount_;
+        orders_.insert({order->GetOrderId(), OrderEntry{order, levelPtr->slots_.size() - 1}});
 
         // Pass the IOC order's ID so MatchOrders can cancel the unfilled remainder
         // directly, without scanning the entire book.
@@ -408,21 +441,25 @@ public:
         const std::size_t idx = entry.location_;
         orders_.erase(orderId);
 
-        auto &orders = (side == Side::Sell)
+        auto &level = (side == Side::Sell)
             ? asks_.at(price)
             : bids_.at(price);
+        auto &slots = level.slots_;
 
-        // Erase in place to preserve FIFO time priority within the price level.
-        // The shifted suffix needs fresh indices in the lookup map.
-        orders.erase(orders.begin() + static_cast<std::ptrdiff_t>(idx));
-        for (std::size_t i = idx; i < orders.size(); ++i) {
-            orders_.at(orders[i]->GetOrderId()).location_ = i;
-        }
+        // Leave a tombstone instead of moving another order into the slot, so the
+        // survivors keep their arrival order (FIFO time priority). Trailing
+        // tombstones are popped right away since nothing sits behind them.
+        slots[idx] = nullptr;
+        --level.liveCount_;
+        while (!slots.empty() && !slots.back()) slots.pop_back();
 
-        if (side == Side::Sell) {
-            if (orders.empty()) asks_.erase(price);
-        } else {
-            if (orders.empty()) bids_.erase(price);
+        if (level.liveCount_ == 0) {
+            if (side == Side::Sell) asks_.erase(price);
+            else                    bids_.erase(price);
+        } else if (2 * level.liveCount_ < slots.size()) {
+            // More than half the slots are tombstones: compact. Every tombstone
+            // removed here was created by one cancel, so the cost is amortized O(1).
+            CompactLevel(level);
         }
     }
 
@@ -442,20 +479,21 @@ public:
         bidInfos.reserve(orders_.size());
         askInfos.reserve(orders_.size());
 
-        auto CreateLevelInfos = [](Price price, const OrderPointers &orders) {
+        auto CreateLevelInfos = [](Price price, const PriceLevel &level) {
             return LevelInfo{
-                price, std::accumulate(orders.begin(), orders.end(), (Quantity)0,
+                price, std::accumulate(level.slots_.begin(), level.slots_.end(), (Quantity)0,
                     [](std::size_t runningSum, const OrderPointer &order) {
-                        return runningSum + order->GetRemainingQuantity();
+                        // Cancelled slots hold nullptr and contribute nothing.
+                        return order ? runningSum + order->GetRemainingQuantity() : runningSum;
                     })
             };
         };
 
-        for (const auto &[price, orders]: bids_) {
-            bidInfos.push_back(CreateLevelInfos(price, orders));
+        for (const auto &[price, level]: bids_) {
+            bidInfos.push_back(CreateLevelInfos(price, level));
         }
-        for (const auto &[price, orders]: asks_) {
-            askInfos.push_back(CreateLevelInfos(price, orders));
+        for (const auto &[price, level]: asks_) {
+            askInfos.push_back(CreateLevelInfos(price, level));
         }
 
         return OrderbookLevelInfos(bidInfos, askInfos);
